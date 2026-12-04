@@ -138,12 +138,12 @@ run 生命周期、进度事件、取消与子代理回收，风险和体量都�
 
 ```bash
 # 1) 插件目录（与其它 @local 插件同构）
-#    /Users/wench/Documents/DS Harness/dsh-workflow-model-guard-plugin/
+#    /Users/wench/Harness/DS Harness/dsh-workflow-model-guard-plugin/
 #      package.json  index.js  cordis.patch.yml  locale/{zh,en}.json  tools/self-test.mjs  README.md
 
 # 2) 注册进 profile：~/.dsh/profiles/desktop/package.json 两处
 #    dsh.profile.bundles   += "@local/dsh-workflow-model-guard"
-#    dependencies          += "@local/dsh-workflow-model-guard": "link:/Users/wench/Documents/DS Harness/dsh-workflow-model-guard-plugin"
+#    dependencies          += "@local/dsh-workflow-model-guard": "link:/Users/wench/Harness/DS Harness/dsh-workflow-model-guard-plugin"
 
 # 3) 链接进 profile
 cd /Users/wench/.dsh/profiles/desktop && pnpm install

@@ -237,7 +237,7 @@ a non-string script argument is left to the tool itself     # → allow
 ## 6. 最终代码的自检与「新进程加载」
 
 ```bash
-$ cd "/Users/wench/Documents/DS Harness/dsh-workflow-model-guard-plugin"
+$ cd "/Users/wench/Harness/DS Harness/dsh-workflow-model-guard-plugin"
 $ node tools/self-test.mjs
 58/58 checks passed
 ```
