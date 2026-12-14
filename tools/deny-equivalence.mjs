@@ -4,6 +4,9 @@
  *
  * Run: `node tools/deny-equivalence.mjs`
  *
+ * The allowed list is read through the same `allowedRoutes()` service method
+ * path A uses on DSH 0.3.0-rc.2 (there is no session projection anymore).
+ *
  * Why this exists: the desktop profile is a live profile, so a bundle added at
  * runtime mounts without a restart — but Node caches the plugin module by URL,
  * so later edits to `index.js` do NOT reach the already-running instance. When
@@ -22,14 +25,24 @@ const allowed = [
   { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
 ]
 
+const readBack = __test.readAllowedRoutes({
+  get(key) {
+    return key === 'subagentModelSelection' ? { allowedRoutes: () => allowed } : undefined
+  },
+})
+if (!Array.isArray(readBack) || readBack.length !== allowed.length) {
+  console.error('expected readAllowedRoutes() to return the live allowedRoutes() list; got', JSON.stringify(readBack))
+  process.exit(1)
+}
+
 const script = `const out = await agent('Reply with exactly: ok.', { provider: 'acme', model: 'nope' })\nreturn { got: out }`
 
 const config = __test.validateConfig({}).value
-const judged = __test.scanRouteProperties(script).map((candidate) => __test.judgeCandidate(candidate, allowed))
+const judged = __test.scanRouteProperties(script).map((candidate) => __test.judgeCandidate(candidate, readBack))
 const violations = judged.filter((item) => item.verdict === 'violation')
 
 if (violations.length === 0) {
   console.error('expected a violation for acme/nope; got', JSON.stringify(judged))
   process.exit(1)
 }
-console.log(__test.denyReason(config, violations, allowed))
+console.log(__test.denyReason(config, violations, readBack))

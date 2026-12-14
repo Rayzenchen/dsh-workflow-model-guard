@@ -6,7 +6,9 @@
 
 让「子智能体」插件里那份**「允许选择的模型」白名单**，也管到 `workflow` 这条派子代理的路上。
 
-Host 半边、无 Client 半边。**零配置即可用**；所有旋钮都有默认值。实测 DSH 版本：`0.2.2-rc.5`。
+Host 半边、无 Client 半边。**零配置即可用**；所有旋钮都有默认值。适配 DSH 版本：`0.3.0-rc.2`（`engines.dsh: ^0.3.0-rc.2`）。
+
+> 0.3.0-rc.2 适配：白名单改为从当前 Host 设置 `subagentModelSelection.allowedRoutes()` 读取；子代理模型选择关闭或服务缺失时，显式路由只允许父级当前路由（`agent.model.current()`），不再把“读不到设置”当作无限制放行。
 
 ## 安装
 
@@ -39,7 +41,7 @@ github:Rayzenchen/dsh-workflow-model-guard
 | | 路 A：`subagent` 工具 | 路 B：`workflow` 工具的 `agent()` |
 |---|---|---|
 | 谁实现 | `@deepseek-ai/dsh-tool-subagent` | `@deepseek-ai/dsh-workflow-ptc` |
-| 白名单 | **有**：`assertAllowedModelSelection()`，越权报 `child LLM route "P/M" is not allowed for this Session` | **没有**：grep `allowedModels` / `modelSelectionPolicy` / `not allowed for this Session` 在 `dsh-workflow-ptc` + `dsh-tool-workflow` 命中 **0 次** |
+| 白名单 | **有**：`assertAllowedModelSelection()`，越权报 `child LLM route "P/M" is not allowed by the current subagent model selection setting` | **没有**：grep `allowedRoutes` / `modelSelectionPolicy` / `not allowed` 在 `dsh-workflow-ptc` + `dsh-tool-workflow` 命中 **0 次** |
 | 路由怎么传下去 | 校验后才建子代理 | `agent()` 收下 `provider`/`model` → `startChild()` → `ctx.subagents.start(provider, { agentOptions: { provider, model } })`，**中间没有任何策略校验** |
 | 出错表现 | 抛错，模型看得见 | `agent()` **resolve 成 `null`**，`parallel()`/`pipeline()` 再把 `null` 变成该条目的 `null`——整个 run 报 `completed` |
 
@@ -59,14 +61,12 @@ workflow: agent('…', { provider: 'deepseek-official', model: 'deepseek-flash' 
 
 | 位置 | 内容 | 谁在用 |
 |---|---|---|
-| 设置插件 `@deepseek-ai/dsh-tool-subagent/model-selection-settings`，Host 服务名 `subagentModelSelection` | `current()` → `{ enabled, allowedModels }`；`enabled && 空列表` 时**故意抛错** | Settings UI / 新会话组装的取值来源 |
-| **会话投影 `subagentModelSelectionPolicy`** | `[{provider, model}]`（**没有 enabled 字段，有值即启用**）；子会话继承；改设置不影响它 | `list_subagent_models` 过滤的就是它，路 A 校验的也是它 |
+| 设置服务 `subagentModelSelection`（`@deepseek-ai/dsh-tool-subagent`） | `allowedRoutes()` → 当前 Host 设置的 `{provider, model}[]`；设置关闭或服务缺失时返回 `undefined`；启用但列表为空/非法时抛 `INVALID_MODEL_SELECTION_SETTINGS` | `list_subagent_models` 与路 A 的 `assertAllowedModelSelection` 都在每次调用时读它 |
+| **父 Agent 的当前路由** | `agent.model.current()`（返回 `{provider, model, …}`；读不到时防御性回退 `agent.options` 的 `provider`/`model`，并记录一次日志） | 设置关闭/缺失时，路 A 的 `assertAllowedModelSelection` 只允许显式选择与它完全相同的路由 |
 
-→ 本插件的读取顺序：**先读投影，读不到才回退服务**。两者不一致时以投影为准，因为它才是模型在
-`list_subagent_models` 里看到的同一份。
-
-投影为 `null`（本会话没捕获策略）时**不设限**——因为路 A 在这种会话里同样不限制。本插件的目标是
-**与路 A 对齐**，不是另立一套更严的规矩。
+本插件每次调用都读当前 Host 设置：`ctx.get('subagentModelSelection')?.allowedRoutes()`；没有会话快照，改设置下次调用即生效。
+`undefined`（设置关闭或服务缺失）**不是无限制放行**：只允许与父级当前路由相同的显式路由；插件用与路 A 相同的 `agent.model.current()` 形态读取父路由。
+`allowedRoutes()` 抛错时映射为不可读：默认放行，`denyWhenPolicyUnreadable: true` 时 deny；设置关闭但读不到父路由也按不可读处理。
 
 ---
 
@@ -74,8 +74,8 @@ workflow: agent('…', { provider: 'deepseek-official', model: 'deepseek-flash' 
 
 | 强度 | 扩展点 | 模式 | 本插件做什么 | 官方先例 |
 |---|---|---|---|---|
-| 软 | `ctx.systemPrompt.section({ name, order, text })` | 有序段落，`text` **可以是函数**（按 agent 作用域、每请求求值），渲染为空串的段落会被 `renderPrompt` 丢掉 | 注入一段指导：要指定 `provider`/`model` 就**先调 `list_subagent_models`**、只从它返回的路由里选；不确定就不传，留空即继承父路由。并附上本会话当前允许的路由 | `dsh-tool-workflow` 自己（`tool:workflow` 段）、`dsh-agent-instructions`、`dsh-plan-mode`、`dsh-todo-discipline` |
-| 硬 | `ctx.on('tools/pre-execute', (exec, next) => …)` | **waterfall**，默认 `{kind:'allow'}`；可返回 `{kind:'deny', reason}` / `{kind:'ask', reason}` / `{kind:'cancel'}` | 拦 `exec.name === 'workflow'`，静态读出脚本里 `agent()` 要的 `provider`/`model`，不在允许列表就 `deny`，reason 里点名非法路由、列出允许路由、给出两条出路 | `dsh-hooks-claude-code`（PreToolUse）、`dsh-experimental-auto-review`、`dsh-workspace-changes` |
+| 软 | `ctx.systemPrompt.section({ name, order, text })` | 有序段落，`text` **可以是函数**（按 agent 作用域、每请求求值），渲染为空串的段落会被 `renderPrompt` 丢掉 | 注入一段指导：要指定 `provider`/`model` 就**先调 `list_subagent_models`**、只从它返回的路由里选；不确定就不传，留空即继承父路由。并附上当前允许的路由（设置关闭时附父级当前路由） | `dsh-tool-workflow` 自己（`tool:workflow` 段）、`dsh-agent-instructions`、`dsh-plan-mode`、`dsh-todo-discipline` |
+| 硬 | `ctx.on('tools/pre-execute', (exec, next) => …)` | **waterfall**，默认 `{kind:'allow'}`；可返回 `{kind:'deny', reason}` / `{kind:'ask', reason}` / `{kind:'cancel'}` | 拦 `exec.name === 'workflow'`，静态读出脚本里 `agent()` 要的 `provider`/`model`：不在允许列表（设置关闭时不是父级当前路由）就 `deny`，reason 里点名非法路由、列出允许路由或父路由、给出两条出路 | `dsh-hooks-claude-code`（PreToolUse）、`dsh-experimental-auto-review`、`dsh-workspace-changes` |
 
 **软层「只在 workflow 挂载时注入」怎么做到零成本**：段落的 `text` 是个函数，里面用
 `ctx.tools.get('workflow', agent)`（agent 作用域查询，官方 `Tools.get(name, scope)`）判断这个 agent
@@ -123,6 +123,10 @@ Two ways to fix this, then call the workflow tool again:
 
 判定不了时默认 `unresolvedRoute: allow`，即**只拦能证明的**（宁可漏、不误伤）。想更严可以设成
 `deny` 或 `ask`，代价是：用变量拼路由的合法脚本也会被拦/被问。
+
+设置关闭/服务缺失时，硬层改为与路 A 相同的“仅父级当前路由”判定：两个字面量必须正好是
+`agent.model.current()` 返回的那一对；只给与父级相同的那半边也允许（另一半继承父级）。父路由读不到时按
+`unreadable` 处理，由 `denyWhenPolicyUnreadable` 决定放行还是 deny。
 
 **真正的完备方案**是替换/包装 workflow 引擎（`ctx.workflowEngine`，官方 README 明说
 "a hardened engine swaps in without touching what the model sees"），在 `startChild` 处对
@@ -177,7 +181,7 @@ row（不报错但冗余，与其它 5 个 `@local` 插件的约定不一致）�
 | `injectGuidance` | `true` | 软层开关 |
 | `enforceRoutes` | `true` | 硬层开关 |
 | `unresolvedRoute` | `allow` | 读不出静态路由时怎么办：`allow` / `deny` / `ask` |
-| `denyWhenPolicyUnreadable` | `false` | 允许列表**完全读不到**时是否 deny（默认放行：读不到就不猜） |
+| `denyWhenPolicyUnreadable` | `false` | 路由策略读不到（`allowedRoutes()` 抛错，或设置关闭但父路由读不到）时是否 deny（默认放行：读不到就不猜） |
 
 配置校验是 fail-loud 的：未知键、类型不对、枚举越界都会在加载时报 issue，而不是静默失效。
 
@@ -188,22 +192,23 @@ row（不报错但冗余，与其它 5 个 `@local` 插件的约定不一致）�
 ### 快循环（无需 Harness、无网络）
 
 ```bash
-node tools/self-test.mjs     # 58 checks：静态扫描 / 判定 / 策略来源优先级 / apply() 两层行为
+node tools/self-test.mjs     # 85 checks：静态扫描 / 判定 / allowedRoutes() 与父路由 / apply() 两层行为
 ```
 
 ### 验收（在真实会话里）
 
 1. **软层**：新会话里，当 workflow 工具可见时，系统提示词里应出现 `Workflow subagent model selection…`
-   一段（含本会话允许路由）；workflow 工具不可见时该段渲染为空、整段不注入。
+   一段（允许列表启用时含允许路由；设置关闭时含父级当前路由）；workflow 工具不可见时该段渲染为空、整段不注入。
    *取证据*：会话日志的 `system/message` 记录里就是每步的完整系统提示词（`~/.dsh/sessions/<workspace>/<session>/session.v4.jsonl.zstd`，
    多帧 zstd，需逐帧解压）。
-2. **硬层拒绝**：`workflow` 脚本里 `agent(p, { provider: 'X', model: 'Y' })` 的 `X/Y` 不在本会话允许列表
-   → 该调用被 deny，reason 里点名 `X/Y` 并列出允许路由。
+2. **硬层拒绝**：`workflow` 脚本里 `agent(p, { provider: 'X', model: 'Y' })` 的 `X/Y` 不在当前允许列表
+   （设置关闭时不是父级当前路由）→ 该调用被 deny，reason 里点名 `X/Y` 并列出允许路由或父路由。
 3. **硬层放行**：指定一条**在**列表里的路由 → 正常执行，子代理真的回话。
 4. **不指定不受影响**：脚本完全不传 `provider`/`model` → 正常执行（继承父路由）。
-5. **不误伤**：`subagent` 与其它工具不受影响；字符串/注释里的 `provider: 'x'` 不被误判；插件缺失或抛错时 DSH 仍正常启动。
+5. **设置关闭时的父路由边界**：把“允许选择的模型”关掉，显式 `provider`/`model` 与父级当前路由不同 → deny；相同 → 放行；省略 → 继承放行。
+6. **不误伤**：`subagent` 与其它工具不受影响；字符串/注释里的 `provider: 'x'` 不被误判；插件缺失或抛错时 DSH 仍正常启动。
 
-逐条实际命令与原始输出见 **[VERIFICATION.md](./VERIFICATION.md)**。
+0.2.2-rc.5 时代的历史命令与原始输出见 **[VERIFICATION.md](./VERIFICATION.md)**；0.3.0-rc.2 的适配以本 README 与 `tools/self-test.mjs` 为准。
 
 ---
 

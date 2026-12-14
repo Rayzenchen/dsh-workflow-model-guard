@@ -1,5 +1,9 @@
 # 验证记录 — dsh-workflow-model-guard
 
+> 历史记录：本文记录 2026-10-14 在 DSH `0.2.0-rc.2` 上的验收。文中 `subagentModelSelectionPolicy`
+> 投影、`service.current()` 等接口在后续 DSH 已移除；当前 0.3.0-rc.2 的实现、测试与验证方法以
+> [README.md](./README.md) 和 `tools/self-test.mjs` 为准。
+
 时间：2026-10-14 13:05–13:45（Asia/Shanghai）
 环境：macOS，DSH 0.2.0-rc.2（asar 打包），profile `desktop`（live profile，`hmr` 启用），
 本会话允许列表（会话投影 `subagentModelSelectionPolicy`）＝

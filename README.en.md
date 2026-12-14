@@ -6,7 +6,9 @@
 
 Makes the subagent model-selection allow-list govern the `workflow` tool too.
 
-A DeepSeek Harness (`dsh`) plugin. Host-only bundle: no client code, no UI.
+A DeepSeek Harness (`dsh`) plugin. Host-only bundle: no client code, no UI. Compatible DSH version: **`0.3.0-rc.2`** (`engines.dsh: ^0.3.0-rc.2`).
+
+> 0.3.0-rc.2 adaptation: the allow-list comes from the live Host setting `subagentModelSelection.allowedRoutes()`. When subagent model selection is disabled (or the service is absent), an explicit route is allowed only when it equals the parent Agent's current route (`agent.model.current()`), never as an unrestricted allow.
 
 ---
 
@@ -17,7 +19,7 @@ DSH has two "parent delegates to a child" paths, and only one of them is policed
 | | Path A: the `subagent` tool | Path B: the `workflow` tool's `agent()` |
 |---|---|---|
 | Who implements it | `@deepseek-ai/dsh-tool-subagent` | `@deepseek-ai/dsh-workflow-ptc` |
-| Allow-list | **yes** — `child LLM route "P/M" is not allowed for this Session` | **no** policy check anywhere in between |
+| Allow-list | **yes** — `child LLM route "P/M" is not allowed by the current subagent model selection setting` | **no** policy check anywhere in between |
 | Failure shape | throws, the model sees it | `agent()` resolves to `null`, `parallel()`/`pipeline()` turn that into a `null` item, and the run still reports `completed` |
 
 One bad route therefore used to be able to kill a hundred children silently, while the allow-list that
@@ -27,12 +29,17 @@ would have caught it never saw the call.
 
 | Layer | Extension point | What it does |
 |---|---|---|
-| Soft | `ctx.systemPrompt.section({ text })` | While the `workflow` tool *and* `list_subagent_models` are actually visible to the agent being assembled, adds a short instruction: check the live route list first, choose only from it, and omit `provider`/`model` when unsure. Includes this Session's allowed routes. The section's text is a function, so a composition without the workflow tool pays nothing. |
-| Hard | `tools/pre-execute` (waterfall) | On `exec.name === 'workflow'`, tokenizes the script (strings, template literals, comments and regex literals are recognised, so prose mentioning `provider: 'x'` is never read as code) and reads the `provider`/`model` object properties. An off-list literal route is denied with a reason that names it, lists the allowed routes, and gives the two ways to fix the script. |
+| Soft | `ctx.systemPrompt.section({ text })` | While the `workflow` tool *and* `list_subagent_models` are actually visible to the agent being assembled, adds a short instruction: check the live route list first, choose only from it, and omit `provider`/`model` when unsure. Includes the live allowed routes (or the parent Agent's current route when selection is disabled). The section's text is a function, so a composition without the workflow tool pays nothing. |
+| Hard | `tools/pre-execute` (waterfall) | On `exec.name === 'workflow'`, tokenizes the script (strings, template literals, comments and regex literals are recognised, so prose mentioning `provider: 'x'` is never read as code) and reads the `provider`/`model` object properties. An off-list literal route (or, when selection is disabled, a route other than the parent route) is denied with a reason that names it, lists the allowed routes or parent route, and gives the two ways to fix the script. |
 
-The allowed list is the same authority path A enforces: the `subagentModelSelectionPolicy` session
-projection, with the live `subagentModelSelection` Settings service as a fallback. A Session that captured
-no policy is not restricted here either — the goal is parity with path A, not a second, stricter policy.
+The allow-list authority is the same one path A reads on every call: the live Host setting
+`ctx.get('subagentModelSelection')?.allowedRoutes()`. `undefined` means selection is disabled or the
+setting service is absent — not an unrestricted allow: path A then accepts an explicit route only
+when it equals the parent Agent's current provider/model. This plugin reads that route through
+`agent.model.current()` (with a defensive `agent.options` fallback), the same shape path A's
+`parentAgentOptionsForDelegation()` uses. A throwing `allowedRoutes()` (e.g. an enabled but invalid
+list) is "unreadable": fail-open by default, deny with `denyWhenPolicyUnreadable: true`. The same
+applies when selection is disabled and the parent route cannot be read.
 
 ## What the hard layer honestly is
 
@@ -49,6 +56,11 @@ static reader can be complete. It never evaluates the script. A denial is issued
 | route passed in from outside the script (`args`) | invisible |
 
 Unknown cases follow `unresolvedRoute` (`allow` by default — catch only what can be proven).
+
+When selection is disabled or the service is absent, the hard layer switches to path A's
+"parent route only" rule: both literal halves must equal `agent.model.current()`; a single half equal
+to the parent's half is allowed because the other half is inherited. If the parent route cannot be
+read, the policy is unreadable and `denyWhenPolicyUnreadable` applies.
 
 ## Install
 
@@ -76,7 +88,7 @@ models**. This plugin only extends where that list is enforced.
 | `injectGuidance` | `true` | Soft layer. |
 | `enforceRoutes` | `true` | Hard layer. |
 | `unresolvedRoute` | `allow` | What to do when a route cannot be read statically: `allow` / `deny` / `ask`. |
-| `denyWhenPolicyUnreadable` | `false` | Deny when the allowed list cannot be read at all. |
+| `denyWhenPolicyUnreadable` | `false` | Deny when the route policy cannot be read (a throwing `allowedRoutes()`, or a disabled setting whose parent route cannot be read). Default: step aside. |
 
 Configuration fails loudly: unknown keys, wrong types and out-of-range enum values are reported at load
 time rather than silently ignored.
@@ -87,20 +99,22 @@ time rather than silently ignored.
   passes — it never went through a policy in the first place.
 - The complete fix belongs in the workflow engine (`ctx.workflowEngine.startChild`), where the *evaluated*
   final route is available. This plugin deliberately does not take over the engine's run lifecycle.
-- Depends on internal shapes (`tools/pre-execute` decisions, `ctx.tools.get(name, agent)`, the
-  `subagentModelSelectionPolicy` projection). Re-run the self-test and check those with Inspect after
-  every DSH upgrade.
+- Depends on internal shapes (`tools/pre-execute` decisions, `ctx.tools.get(name, agent)`,
+  `subagentModelSelection.allowedRoutes()`, `agent.model.current()` / `agent.options`). Re-run the
+  self-test and check those with Inspect after every DSH upgrade.
 - `reasoning_effort` is not covered: the workflow engine currently rejects that option outright.
 
 ## Compatibility
 
-Built and verified against **DSH `0.2.2-rc.5`** (macOS desktop profile).
+Targets **DSH `0.3.0-rc.2`** (`engines.dsh: ^0.3.0-rc.2`; macOS desktop profile). The API contract was
+checked against the installed 0.3.0-rc.2 source/types; the offline self-tests do not replace a
+live-session verification after installation.
 
 ## Tests
 
 ```bash
 node --check index.js
-node tools/self-test.mjs        # 59 checks: scanner, verdicts, policy sources, both layers
+node tools/self-test.mjs        # 85 checks: scanner, verdicts, live route policy, both layers
 node tools/deny-equivalence.mjs # renders the denial reason
 ```
 

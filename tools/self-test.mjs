@@ -61,6 +61,12 @@ equal(
 )
 
 equal(
+  verdictOf(`await agent('x', { provider: 'opencode-go', model: 'deepseek-chat' })`),
+  ['violation'],
+  'provider from one allowed route + model from another → violation (the exact pair is required)',
+)
+
+equal(
   verdictOf(`await pipeline(items, async (item) => agent(item, { model: 'deepseek-v4.1-flash' }))`),
   ['unknown'],
   'model-only, model is allowed for some provider → unknown (cannot know the parent provider)',
@@ -159,35 +165,24 @@ ok(soft.includes('- deepseek-official/deepseek-chat'), 'guidance embeds the allo
 
 // #endregion
 
-// #region which authority the allowed list comes from (path A's precedence)
+// #region the live route policy (DSH 0.3.0-rc.2 path A)
 
 /** Build a stub plugin context with only the surfaces this plugin touches. */
-function stubContext({ projection = 'absent', projectionUnregistered = false, projectionThrows = false, service = 'absent', serviceThrows = false, tools = {} } = {}) {
+function stubContext({ routes = 'absent', routesThrows = false, tools = {} } = {}) {
   const sections = []
   const listeners = new Map()
+  const warnings = []
   const ctx = {
-    logger: { warn: () => {} },
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
     get: (key) => {
-      if (key === 'sessionProjections') {
-        if (projection === 'absent') return undefined
+      if (key === 'subagentModelSelection') {
+        if (routes === 'absent' && !routesThrows) return undefined
         return {
-          stateOf: () => {
-            if (projectionThrows) throw new Error('projection boom')
-            if (projectionUnregistered) return undefined
-            return projection
+          allowedRoutes: () => {
+            if (routesThrows) throw new Error('allowedRoutes boom')
+            return routes
           },
         }
-      }
-      if (key === 'subagentModelSelection') {
-        if (serviceThrows) {
-          return {
-            current: () => {
-              throw new Error('service boom')
-            },
-          }
-        }
-        if (service === 'absent') return undefined
-        return { current: () => service }
       }
       return undefined
     },
@@ -204,54 +199,85 @@ function stubContext({ projection = 'absent', projectionUnregistered = false, pr
       return () => {}
     },
   }
-  return { ctx, sections, listeners }
+  return { ctx, sections, listeners, warnings }
 }
 
 const AGENT = { session: { id: 'session-under-test' } }
-const PROJECTION_ROUTES = [{ provider: 'proj', model: 'only' }]
-const SERVICE_ROUTES = { enabled: true, allowedModels: [{ provider: 'svc', model: 'other' }] }
+const PARENT_ROUTE = { provider: 'parent-provider', model: 'parent-model' }
+const PARENT_AGENT = {
+  session: { id: 'session-under-test' },
+  options: { provider: 'option-provider', model: 'option-model' },
+  model: { current: () => PARENT_ROUTE },
+}
+const ROUTE_LIST = [{ provider: 'proj', model: 'only' }]
 
-equal(
-  __test.readAllowedRoutes(stubContext({ projection: PROJECTION_ROUTES, service: SERVICE_ROUTES }).ctx, AGENT),
-  PROJECTION_ROUTES,
-  'projection and Settings disagree → the projection wins (the list list_subagent_models shows)',
-)
+equal(__test.readAllowedRoutes(stubContext({ routes: ROUTE_LIST }).ctx), ROUTE_LIST,
+  'allowedRoutes() is the live allowed list')
+equal(__test.readAllowedRoutes(stubContext({ routes: undefined }).ctx), __test.PARENT_ONLY,
+  'allowedRoutes() === undefined → parent-only, never an unrestricted allow')
+const missingAuthority = stubContext({})
+equal(__test.readAllowedRoutes(missingAuthority.ctx), __test.PARENT_ONLY,
+  'missing subagentModelSelection service → parent-only')
+ok(missingAuthority.warnings.some((warning) => warning.includes('limited to the parent Agent route')),
+  'missing authority logs that explicit routes are limited to the parent route')
+equal(__test.readAllowedRoutes(stubContext({ routesThrows: true }).ctx), __test.UNREADABLE,
+  'allowedRoutes() throws → unreadable')
 
+equal(__test.readParentRoute(stubContext({}).ctx, PARENT_AGENT), PARENT_ROUTE,
+  'parent route is read from agent.model.current()')
+const fallback = stubContext({})
 equal(
-  __test.readAllowedRoutes(stubContext({ projection: null, service: SERVICE_ROUTES }).ctx, AGENT),
-  undefined,
-  'projection is null → not governed, exactly like path A (the Settings fallback is not consulted)',
+  __test.readParentRoute(fallback.ctx, {
+    options: { provider: 'option-provider', model: 'option-model' },
+    model: { current: () => undefined },
+  }),
+  { provider: 'option-provider', model: 'option-model' },
+  'agent.model.current() undefined → defensive agent.options fallback',
 )
+ok(fallback.warnings.some((warning) => warning.includes('using agent.options')),
+  'agent.options fallback is logged')
+const throwingModel = stubContext({})
+equal(
+  __test.readParentRoute(throwingModel.ctx, {
+    options: { provider: 'option-provider', model: 'option-model' },
+    model: { current: () => { throw new Error('model boom') } },
+  }),
+  { provider: 'option-provider', model: 'option-model' },
+  'throwing agent.model.current() → defensive agent.options fallback',
+)
+ok(throwingModel.warnings.some((warning) => warning.includes('model boom')),
+  'throwing agent.model.current() is logged')
+const noParent = stubContext({})
+equal(__test.readParentRoute(noParent.ctx, AGENT), undefined,
+  'an Agent without options/model → no parent route')
+ok(noParent.warnings.some((warning) => warning.includes('could not read the parent Agent route')),
+  'missing parent route is logged')
 
-equal(
-  __test.readAllowedRoutes(stubContext({ projectionThrows: true, service: SERVICE_ROUTES }).ctx, AGENT),
-  SERVICE_ROUTES.allowedModels,
-  'projection unreadable → falls back to the live Settings service',
-)
+equal(__test.readRoutePolicy(stubContext({ routes: ROUTE_LIST }).ctx, AGENT),
+  { kind: 'list', routes: ROUTE_LIST }, 'enabled setting → allow-list policy')
+equal(__test.readRoutePolicy(stubContext({ routes: undefined }).ctx, PARENT_AGENT),
+  { kind: __test.PARENT_ONLY, route: PARENT_ROUTE }, 'disabled setting → parent-only policy')
+equal(__test.readRoutePolicy(stubContext({ routes: undefined }).ctx, AGENT),
+  { kind: __test.UNREADABLE }, 'disabled setting without a readable parent route → unreadable')
 
-equal(
-  __test.readAllowedRoutes(stubContext({ projectionThrows: true, serviceThrows: true }).ctx, AGENT),
-  'unreadable',
-  'both authorities unreadable → "unreadable" (the caller decides)',
-)
+function parentVerdictOf(script, parent = PARENT_ROUTE) {
+  return __test.scanRouteProperties(script)
+    .flatMap((candidate) => __test.judgeParentOnlyCandidate(candidate, parent))
+    .map((item) => item.verdict)
+}
 
-equal(
-  __test.readAllowedRoutes(stubContext({ projectionThrows: true, service: { enabled: false, allowedModels: [] } }).ctx, AGENT),
-  undefined,
-  'Settings present but disabled → not governed',
-)
-
-equal(
-  __test.readAllowedRoutes(stubContext({ projectionUnregistered: true, service: SERVICE_ROUTES }).ctx, AGENT),
-  SERVICE_ROUTES.allowedModels,
-  'projection unit not registered → Settings is consulted (a disabled subagent plugin must not hide the live list)',
-)
-
-equal(
-  __test.readAllowedRoutes(stubContext({}).ctx, AGENT),
-  undefined,
-  'no authority at all → not governed (fail open, with one warning per composition)',
-)
+equal(parentVerdictOf(`await agent('x', { provider: 'parent-provider', model: 'parent-model' })`), ['ok'],
+  'parent-only: exact parent route → ok')
+equal(parentVerdictOf(`await agent('x', { provider: 'acme', model: 'nope' })`), ['violation'],
+  'parent-only: a different explicit route → violation')
+equal(parentVerdictOf(`await agent('x', { provider: 'parent-provider' })`), ['ok'],
+  'parent-only: matching provider half (model inherited from parent) → ok')
+equal(parentVerdictOf(`await agent('x', { model: 'parent-model' })`), ['ok'],
+  'parent-only: matching model half (provider inherited from parent) → ok')
+equal(parentVerdictOf(`await agent('x', { provider: 'acme' })`), ['violation'],
+  'parent-only: a different provider half → violation')
+equal(parentVerdictOf(`await agent('x', { provider: someVar })`), ['unknown'],
+  'parent-only: a computed route stays unknown for unresolvedRoute')
 
 // #endregion
 
@@ -263,7 +289,7 @@ const DISCOVERY_TOOL = { name: 'list_subagent_models' }
 /** Install the plugin over a stub context and return its registrations. */
 function install(overrides = {}, stub = {}) {
   const built = stubContext({
-    projection: PROJECTION_ROUTES,
+    routes: ROUTE_LIST,
     tools: { workflow: WORKFLOW_TOOL, list_subagent_models: DISCOVERY_TOOL },
     ...stub,
   })
@@ -284,8 +310,12 @@ equal(withoutWorkflow.sections[0].text({ agent: AGENT, scope: AGENT }), '', 'wor
 const withoutDiscovery = install({}, { tools: { workflow: WORKFLOW_TOOL } })
 equal(withoutDiscovery.sections[0].text({ agent: AGENT, scope: AGENT }), '', 'discovery tool not mounted → section renders empty')
 
-const withoutPolicy = install({}, { projection: null })
-equal(withoutPolicy.sections[0].text({ agent: AGENT, scope: AGENT }), '', 'no Session policy → section renders empty')
+const parentOnlySoft = install({}, { routes: undefined })
+const parentOnlyText = parentOnlySoft.sections[0].text({ agent: PARENT_AGENT, scope: PARENT_AGENT })
+ok(parentOnlyText.includes('parent-provider/parent-model'), 'disabled setting guidance embeds the parent Agent route')
+ok(parentOnlyText.includes("Parent Agent's current route"), 'disabled setting guidance names the parent route as the only allowed explicit route')
+equal(install({}, { routesThrows: true }).sections[0].text({ agent: PARENT_AGENT, scope: PARENT_AGENT }), '',
+  'unreadable policy → section renders empty')
 
 const noGuidance = install({ injectGuidance: false })
 equal(noGuidance.sections.length, 0, 'injectGuidance: false → no section at all')
@@ -317,8 +347,47 @@ equal([inherited.decision.kind, inherited.passedThrough], ['allow', true], 'hard
 const otherTool = await callGate(gate, { name: 'subagent', arguments: { provider: 'acme', model: 'nope' }, agent: AGENT })
 equal([otherTool.decision.kind, otherTool.passedThrough], ['allow', true], 'hard layer ignores every other tool')
 
-const ungoverned = await callGate(install({}, { projection: null }), { name: 'workflow', arguments: { script: `await agent('x', { provider: 'acme', model: 'nope' })` }, agent: AGENT })
-equal([ungoverned.decision.kind, ungoverned.passedThrough], ['allow', true], 'no Session policy → the guard steps aside')
+const parentOnlyGate = install({}, { routes: undefined })
+const parentDenied = await callGate(parentOnlyGate, {
+  name: 'workflow',
+  arguments: { script: `await agent('x', { provider: 'acme', model: 'nope' })` },
+  agent: PARENT_AGENT,
+})
+equal(parentDenied.decision.kind, 'deny', 'disabled setting denies an explicit route that differs from the parent route')
+ok(parentDenied.decision.reason.includes('parent-provider/parent-model'), 'parent-only denial names the allowed parent route')
+ok(parentDenied.decision.reason.includes('acme/nope'), 'parent-only denial names the offending route')
+
+const parentAllowed = await callGate(parentOnlyGate, {
+  name: 'workflow',
+  arguments: { script: `await agent('x', { provider: 'parent-provider', model: 'parent-model' })` },
+  agent: PARENT_AGENT,
+})
+equal([parentAllowed.decision.kind, parentAllowed.passedThrough], ['allow', true],
+  'disabled setting allows the exact parent route')
+
+const parentProviderOnly = await callGate(parentOnlyGate, {
+  name: 'workflow',
+  arguments: { script: `await agent('x', { provider: 'parent-provider' })` },
+  agent: PARENT_AGENT,
+})
+equal([parentProviderOnly.decision.kind, parentProviderOnly.passedThrough], ['allow', true],
+  'disabled setting allows a provider half equal to the parent (model inherited)')
+
+const parentModelOnly = await callGate(parentOnlyGate, {
+  name: 'workflow',
+  arguments: { script: `await agent('x', { model: 'parent-model' })` },
+  agent: PARENT_AGENT,
+})
+equal([parentModelOnly.decision.kind, parentModelOnly.passedThrough], ['allow', true],
+  'disabled setting allows a model half equal to the parent (provider inherited)')
+
+const parentInherited = await callGate(parentOnlyGate, {
+  name: 'workflow',
+  arguments: { script: `await agent('x')` },
+  agent: PARENT_AGENT,
+})
+equal([parentInherited.decision.kind, parentInherited.passedThrough], ['allow', true],
+  'disabled setting allows a script that names no route')
 
 const strict = install({ unresolvedRoute: 'deny' })
 const strictDecision = await callGate(strict, { name: 'workflow', arguments: { script: `await agent('x', { provider: someVar })` }, agent: AGENT })
@@ -328,13 +397,31 @@ const asking = install({ unresolvedRoute: 'ask' })
 const askDecision = await callGate(asking, { name: 'workflow', arguments: { script: `await agent('x', { model: someVar })` }, agent: AGENT })
 equal(askDecision.decision.kind, 'ask', 'unresolvedRoute: ask → the user is asked instead')
 
-const failClosed = install({ denyWhenPolicyUnreadable: true }, { projectionThrows: true, serviceThrows: true })
+const parentStrict = install({ unresolvedRoute: 'deny' }, { routes: undefined })
+const parentStrictDecision = await callGate(parentStrict, {
+  name: 'workflow',
+  arguments: { script: `await agent('x', { provider: someVar })` },
+  agent: PARENT_AGENT,
+})
+equal(parentStrictDecision.decision.kind, 'deny', 'unresolvedRoute: deny also applies in parent-only mode')
+
+const failClosed = install({ denyWhenPolicyUnreadable: true }, { routesThrows: true })
 const closedDecision = await callGate(failClosed, { name: 'workflow', arguments: { script: `await agent('x')` }, agent: AGENT })
 equal(closedDecision.decision.kind, 'deny', 'denyWhenPolicyUnreadable: true → an unreadable list denies')
 
-const failOpen = install({}, { projectionThrows: true, serviceThrows: true })
+const failOpen = install({}, { routesThrows: true })
 const openDecision = await callGate(failOpen, { name: 'workflow', arguments: { script: `await agent('x')` }, agent: AGENT })
 equal([openDecision.decision.kind, openDecision.passedThrough], ['allow', true], 'default: an unreadable list does not block anything')
+
+const failClosedParent = install({ denyWhenPolicyUnreadable: true }, { routes: undefined })
+const closedParentDecision = await callGate(failClosedParent, { name: 'workflow', arguments: { script: `await agent('x')` }, agent: AGENT })
+equal(closedParentDecision.decision.kind, 'deny',
+  'denyWhenPolicyUnreadable: true → disabled setting with an unreadable parent route also denies')
+
+const failOpenParent = install({}, { routes: undefined })
+const openParentDecision = await callGate(failOpenParent, { name: 'workflow', arguments: { script: `await agent('x')` }, agent: AGENT })
+equal([openParentDecision.decision.kind, openParentDecision.passedThrough], ['allow', true],
+  'default: disabled setting with an unreadable parent route steps aside')
 
 const noEnforcement = install({ enforceRoutes: false })
 equal(noEnforcement.listeners.has('tools/pre-execute'), false, 'enforceRoutes: false → no gate at all')

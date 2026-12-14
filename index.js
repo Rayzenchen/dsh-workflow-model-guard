@@ -11,11 +11,10 @@
  * DSH has two layer-0 "parent delegates to child" paths, and only one of them
  * is policed:
  *
- *   - path A, the `subagent` tool. `@deepseek-ai/dsh-tool-subagent` captures a
- *     per-Session route policy (`subagent/model-selection-policy` event → the
- *     `subagentModelSelectionPolicy` session projection), hands it to
- *     `list_subagent_models`, and calls `assertAllowedModelSelection` before
- *     the child is created. An off-list route dies with
+ *   - path A, the `subagent` tool. `@deepseek-ai/dsh-tool-subagent` reads the
+ *     live Host setting `ctx.get('subagentModelSelection')?.allowedRoutes()`,
+ *     hands the same list to `list_subagent_models`, and calls
+ *     `assertAllowedModelSelection` before the child is created. An off-list route dies with
  *     `child LLM route "P/M" is not allowed for this Session`.
  *   - path B, the `workflow` tool. `@deepseek-ai/dsh-workflow-ptc` runs the
  *     script in a confined Node process; its `agent(prompt, {provider, model})`
@@ -51,8 +50,8 @@
  * Hard — `tools/pre-execute`. A waterfall listener on the tool-call gate; it
  * inspects `exec.name === 'workflow'`, statically reads the routes the script
  * asks for, and returns `{ kind: 'deny', reason }` when one of them is not in
- * the Session's allowed list. The reason names the offending route, lists the
- * allowed routes, and gives the two ways out, because a denial the model
+ * the current policy. The reason names the offending route, lists the
+ * allowed routes (or the parent route when selection is disabled), and gives the two ways out, because a denial the model
  * cannot act on is just a stall.
  *
  * ## What the hard layer honestly is, and is not
@@ -69,21 +68,21 @@
  * routes (`unresolvedRoute: 'deny' | 'ask'`). A route assembled at runtime
  * from variables is invisible to it, and the README says so.
  *
- * ## Where the allowed list comes from, and why that order
+ * ## Where the allowed list comes from
  *
- * The authority is the same one path A uses: the `subagentModelSelectionPolicy`
- * session projection — the per-Session snapshot, inherited by child Sessions,
- * that `list_subagent_models` itself filters against. It is read first, so the
- * two paths cannot disagree. Only when that projection cannot be read at all
- * (no `sessionProjections` service, no Session, a throwing read) does the
- * plugin fall back to the live Settings service
- * `ctx.get('subagentModelSelection').current()`, whose `current()` throws by
- * design when the list is enabled but empty.
+ * The authority is the same one path A uses: the live Host setting service
+ * `ctx.get('subagentModelSelection')?.allowedRoutes()`. It returns the
+ * authorized `{ provider, model }` routes, or `undefined` when subagent model
+ * selection is disabled or its service is absent. Path A treats `undefined` as
+ * "only the parent Agent's current route may be chosen explicitly"; this plugin
+ * mirrors that: when the list is absent, an explicit route must equal the
+ * parent route read through `agent.model.current()` (with `agent.options` as a
+ * defensive fallback), the same shape `parentAgentOptionsForDelegation()` uses.
  *
- * A projection that reads as `null` means "this Session captured no policy",
- * and path A does not restrict such a Session either — so neither does this
- * plugin. That is deliberate: the point is parity with path A, not a second,
- * stricter policy.
+ * If `allowedRoutes()` throws — for example an enabled list that is empty or
+ * malformed — the policy is "unreadable". By default the guard steps aside
+ * and logs the reason; `denyWhenPolicyUnreadable: true` makes it deny. The same
+ * applies when selection is disabled and the parent route cannot be read.
  *
  * ## Why this file imports nothing
  *
@@ -94,7 +93,8 @@
  * to load at runtime. Nothing here needs one: the only shape this plugin
  * *produces* is the `tools/pre-execute` decision object, and the only ones it
  * *consumes* are plain data (`exec.name`, `exec.arguments`, `exec.agent`,
- * `ctx.tools.get`, `ctx.sessionProjections.stateOf`, `ctx.systemPrompt.section`),
+ * `ctx.tools.get`, `agent.model.current()`, `agent.options`,
+ * `ctx.get('subagentModelSelection').allowedRoutes()`, `ctx.systemPrompt.section`),
  * all reached through the live context.
  *
  * `Config` is a Standard Schema object — the interface cordis's `resolveConfig`
@@ -108,11 +108,12 @@
  * ## Failure discipline
  *
  * Nothing in this plugin may take the profile down or wedge a Session. Every
- * read that can throw (missing service, missing projection, disabled Settings
- * list, a hostile `exec.arguments`) is caught; a failed read degrades to "not
- * governed", i.e. the plugin stays silent and DSH behaves exactly as it did
- * before it was installed. `denyWhenPolicyUnreadable` is the one opt-in that
- * flips that default.
+ * read that can throw (a missing service, a throwing `allowedRoutes()`, a
+ * parent route that cannot be read, a hostile `exec.arguments`) is caught; an
+ * unreadable policy degrades to "not governed" (silent apart from a warning) by
+ * default. A setting that is merely disabled is not unreadable: it allows an
+ * explicit route only when it equals the parent Agent route. The
+ * `denyWhenPolicyUnreadable` option flips the unreadable default to a denial.
  */
 
 /** Cordis plugin name; also the Loader row id in `cordis.patch.yml`. */
@@ -122,15 +123,21 @@ export const name = 'dsh-workflow-model-guard'
  * The two services this plugin registers against. Without a tool registry
  * there is nothing to gate, and without the prompt registry there is nothing
  * to advise, so the plugin stays inactive rather than half-alive. Everything
- * else (`sessionProjections`, `subagentModelSelection`) is read optionally.
+ * else (`subagentModelSelection`, the caller Agent) is read optionally.
  */
 export const inject = ['tools', 'systemPrompt']
 
 /** Producer label used in log lines. */
 const LOG = name
 
-/** The session projection that carries path A's per-Session route policy. */
-const POLICY_PROJECTION = 'subagentModelSelectionPolicy'
+/** Host service that owns the live subagent model-selection setting. */
+const MODEL_SELECTION_SERVICE = 'subagentModelSelection'
+
+/** Marker: the setting is disabled or absent, so only the parent route is allowed. */
+const PARENT_ONLY = 'parent-only'
+
+/** Marker: a route authority exists but could not be read. */
+const UNREADABLE = 'unreadable'
 
 /** Standard Schema interface key, read by cordis `resolveConfig`. */
 const STANDARD_SCHEMA = '~standard'
@@ -168,10 +175,10 @@ const FIELDS = {
    */
   unresolvedRoute: { kind: 'enum', fallback: 'allow', values: ['allow', 'deny', 'ask'] },
   /**
-   * Whether an unreadable policy (no projection AND no Settings service) is
-   * treated as a denial. Off by default: an unreadable list means the plugin
-   * cannot know, and guessing "deny" would break sessions the plugin cannot
-   * see into.
+   * Whether an unreadable policy (a throwing `allowedRoutes()`, or a disabled
+   * setting whose parent route cannot be read) is treated as a denial. Off by
+   * default: an unreadable policy means the plugin cannot know, and guessing
+   * "deny" would break sessions the plugin cannot see into.
    */
   denyWhenPolicyUnreadable: { kind: 'boolean', fallback: false },
 }
@@ -229,7 +236,7 @@ export const Config = {
   },
 }
 
-// #region reading the Session's allowed routes
+// #region reading the subagent route policy
 
 /** Normalize one route list to detached `{provider, model}` pairs. */
 function normalizeRoutes(routes) {
@@ -244,73 +251,153 @@ function normalizeRoutes(routes) {
   return out
 }
 
-/**
- * Contexts already warned about a missing route authority. A composition whose
- * subagent plugin is absent or disabled still loads this plugin (its own two
- * services are injected), so the first enforcement read reports the gap once
- * instead of silently allowing every route forever.
- */
+/** Whether a value is a usable provider/model pair. */
+function asRoute(value) {
+  if (value === null || typeof value !== 'object') return undefined
+  const provider = value.provider
+  const model = value.model
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  return { provider, model }
+}
+
+/** Warn once per owner (an Agent or the plugin context). */
+function warnOnce(seen, owner, ctx, message) {
+  const key = owner !== null && (typeof owner === 'object' || typeof owner === 'function') ? owner : ctx
+  if (key !== null && (typeof key === 'object' || typeof key === 'function')) {
+    if (seen.has(key)) return
+    seen.add(key)
+  }
+  ctx.logger?.warn?.(`${LOG}: ${message}`)
+}
+
+/** Contexts already warned about a missing subagentModelSelection service. */
 const warnedMissingAuthority = new WeakSet()
 
 /**
- * Read the route policy that governs one Session, the way path A reads it.
+ * Agents already warned that agent.model.current() had to be replaced by the
+ * defensive agent.options fallback.
+ */
+const warnedParentRouteFallback = new WeakSet()
+
+/** Agents already warned that no parent Agent route could be read. */
+const warnedParentRouteUnavailable = new WeakSet()
+
+/** Contexts already warned that the service's allowedRoutes method is unusable. */
+const warnedServiceShape = new WeakSet()
+
+/**
+ * Read the live subagent route policy exactly the way path A reads it.
+ *
+ * `ctx.get('subagentModelSelection')?.allowedRoutes()` returns the authorized
+ * routes, or `undefined` when the setting is disabled or its service is absent.
+ * Path A treats that `undefined` as "only the parent Agent's current route may
+ * be chosen explicitly" — so this function reports `PARENT_ONLY`, never a
+ * blanket allow. A throwing `allowedRoutes()` (for example
+ * INVALID_MODEL_SELECTION_SETTINGS for an enabled but empty/invalid list) is
+ * reported as `UNREADABLE` for `denyWhenPolicyUnreadable` to decide.
  *
  * @param ctx - plugin context.
- * @param agent - the Agent whose Session is asking, when the caller has one.
- * @returns the allowed routes, or `undefined` when this Session is not
- *   governed (no policy captured, or no readable authority), or the string
- *   `'unreadable'` when an authority exists but the read failed — callers
- *   decide what an unreadable policy means via `denyWhenPolicyUnreadable`.
+ * @returns the allowed routes, `PARENT_ONLY`, or `UNREADABLE`.
  */
-function readAllowedRoutes(ctx, agent) {
-  // 1. The per-Session snapshot path A enforces and `list_subagent_models` filters against.
-  let projectionRead = false
-  let projectionFailed = false
+function readAllowedRoutes(ctx) {
+  let service
   try {
-    const projections = ctx.get('sessionProjections')
-    const session = agent?.session
-    if (projections !== undefined && session !== undefined && typeof projections.stateOf === 'function') {
-      // Host-only unit: it carries no wire view, so the registry's (deprecated)
-      // stateOf is still the supported read. An unregistered unit answers
-      // `undefined`; a registered-but-unset unit answers `null`.
-      const state = projections.stateOf(session, POLICY_PROJECTION)
-      projectionRead = true
-      if (state === null) return undefined
-      if (Array.isArray(state) && state.length > 0) return normalizeRoutes(state)
-      // Unregistered or empty: keep looking, path A may still be governed by Settings.
-    }
+    service = ctx.get(MODEL_SELECTION_SERVICE)
   } catch (error) {
-    projectionFailed = true
-    ctx.logger?.warn?.(`${LOG}: reading the ${POLICY_PROJECTION} projection failed: ${String(error)}`)
+    ctx.logger?.warn?.(`${LOG}: reading the ${MODEL_SELECTION_SERVICE} service failed: ${String(error)}`)
+    return UNREADABLE
   }
 
-  // 2. Fallback: the live Settings service, used when the projection could not
-  // be read or is not registered at all.
-  try {
-    const service = ctx.get('subagentModelSelection')
-    if (service === undefined) {
-      // No Settings authority either. Only an actual read failure is
-      // "unreadable"; a missing authority is still fail-open, but it is a
-      // configuration gap worth reporting once per composition.
-      if (!projectionRead && !projectionFailed && !warnedMissingAuthority.has(ctx)) {
-        warnedMissingAuthority.add(ctx)
-        ctx.logger?.warn?.(
-          `${LOG}: no route authority is available (session projection "${POLICY_PROJECTION}" is not registered and subagentModelSelection is absent); every workflow route is allowed until the subagent plugin is mounted`,
-        )
-      }
-      return projectionFailed ? 'unreadable' : undefined
-    }
-    const current = service.current?.()
-    if (current !== undefined && current.enabled === true && Array.isArray(current.allowedModels)) {
-      const routes = normalizeRoutes(current.allowedModels)
-      if (routes.length > 0) return routes
-    }
-    // A readable, disabled or empty Settings list governs nothing.
-    return undefined
-  } catch (error) {
-    ctx.logger?.warn?.(`${LOG}: reading the subagentModelSelection service failed: ${String(error)}`)
-    return 'unreadable'
+  if (service === undefined) {
+    warnOnce(warnedMissingAuthority, ctx, ctx,
+      `${MODEL_SELECTION_SERVICE} is absent; subagent model selection is disabled, so explicit workflow routes are limited to the parent Agent route`)
+    return PARENT_ONLY
   }
+  if (typeof service.allowedRoutes !== 'function') {
+    warnOnce(warnedServiceShape, ctx, ctx,
+      `${MODEL_SELECTION_SERVICE}.allowedRoutes() is unavailable; the subagent route policy is unreadable`)
+    return UNREADABLE
+  }
+  try {
+    const routes = service.allowedRoutes()
+    if (routes === undefined) return PARENT_ONLY
+    if (!Array.isArray(routes)) {
+      warnOnce(warnedServiceShape, ctx, ctx,
+        `${MODEL_SELECTION_SERVICE}.allowedRoutes() returned a non-array value; the subagent route policy is unreadable`)
+      return UNREADABLE
+    }
+    return normalizeRoutes(routes)
+  } catch (error) {
+    ctx.logger?.warn?.(`${LOG}: reading ${MODEL_SELECTION_SERVICE}.allowedRoutes() failed: ${String(error)}`)
+    return UNREADABLE
+  }
+}
+
+/**
+ * Read the parent Agent's current route the way path A's
+ * `parentAgentOptionsForDelegation()` does: `agent.model.current()` is the
+ * authority, with `agent.options` as a defensive fallback when that handle is
+ * unavailable. No DSH package is imported: every field is read optionally and
+ * behind try/catch, and both degradation paths leave one warning per Agent.
+ *
+ * @param ctx - plugin context (for logging).
+ * @param agent - the calling Agent, when there is one.
+ * @returns `{ provider, model }`, or undefined when the parent route is unknown.
+ */
+function readParentRoute(ctx, agent) {
+  if (agent === null || agent === undefined) {
+    warnOnce(warnedParentRouteUnavailable, ctx, ctx,
+      'no calling Agent is available; cannot read the parent Agent route, so explicit workflow routes cannot be verified')
+    return undefined
+  }
+  let modelError
+  try {
+    if (typeof agent.model?.current === 'function') {
+      const current = asRoute(agent.model.current())
+      if (current !== undefined) return current
+    }
+  } catch (error) {
+    modelError = error
+  }
+  let optionRoute
+  let optionError
+  try {
+    optionRoute = asRoute(agent.options)
+  } catch (error) {
+    optionError = error
+  }
+  if (optionRoute !== undefined) {
+    const why = modelError !== undefined
+      ? `agent.model.current() failed (${String(modelError)})`
+      : 'agent.model.current() returned no complete route'
+    warnOnce(warnedParentRouteFallback, agent, ctx, `${why}; using agent.options for the parent Agent route`)
+    return optionRoute
+  }
+  const details = [modelError, optionError]
+    .filter((error) => error !== undefined)
+    .map((error) => String(error))
+  warnOnce(warnedParentRouteUnavailable, agent, ctx,
+    `could not read the parent Agent route from agent.model.current() or agent.options${details.length > 0 ? ` (${details.join('; ')})` : ''}; explicit workflow routes cannot be verified`)
+  return undefined
+}
+
+/**
+ * Resolve the complete policy for the gate and the guidance section.
+ *
+ * @returns `{ kind: 'list', routes }`, `{ kind: PARENT_ONLY, route }`, or
+ *   `{ kind: UNREADABLE }`. A disabled setting whose parent route cannot be
+ *   read is unreadable too, so `denyWhenPolicyUnreadable` governs it uniformly.
+ */
+function readRoutePolicy(ctx, agent) {
+  const allowed = readAllowedRoutes(ctx)
+  if (allowed === UNREADABLE) return { kind: UNREADABLE }
+  if (allowed === PARENT_ONLY) {
+    const route = readParentRoute(ctx, agent)
+    if (route === undefined) return { kind: UNREADABLE }
+    return { kind: PARENT_ONLY, route }
+  }
+  return { kind: 'list', routes: allowed }
 }
 
 /** Render a route list for a model-facing message. */
@@ -581,22 +668,25 @@ function scanRouteProperties(source) {
  * `unresolvedRoute`.
  *
  * @param candidate - one scanned object literal.
- * @param allowed - the Session's allowed routes.
+ * @param allowed - the current allowed routes.
  * @returns `{ verdict: 'ok' | 'violation' | 'unknown', route?, why?, line?, snippet? }`.
  */
+function candidateLabel(provider, model) {
+  return provider !== undefined && model !== undefined
+    ? `${provider}/${model}`
+    : provider !== undefined
+      ? `${provider}/<inherited model>`
+      : model !== undefined
+        ? `<inherited provider>/${model}`
+        : '(route not readable statically)'
+}
+
 function judgeCandidate(candidate, allowed) {
   const providerProp = candidate.props.find((prop) => prop.key === 'provider')
   const modelProp = candidate.props.find((prop) => prop.key === 'model')
   const provider = providerProp?.value
   const model = modelProp?.value
-  const label =
-    provider !== undefined && model !== undefined
-      ? `${provider}/${model}`
-      : provider !== undefined
-        ? `${provider}/<inherited model>`
-        : model !== undefined
-          ? `<inherited provider>/${model}`
-          : '(route not readable statically)'
+  const label = candidateLabel(provider, model)
 
   if (provider !== undefined && !allowed.some((route) => route.provider === provider)) {
     return { verdict: 'violation', route: label, why: `provider "${provider}" is not in the allowed list`, line: providerProp.line, snippet: providerProp.snippet }
@@ -606,8 +696,9 @@ function judgeCandidate(candidate, allowed) {
   }
   if (provider !== undefined && model !== undefined) {
     if (isAllowedPair(allowed, provider, model)) return { verdict: 'ok' }
-    // Unreachable by construction: both halves matched, so the pair must match.
-    return { verdict: 'unknown', route: label, why: 'the pair could not be confirmed', line: providerProp.line, snippet: providerProp.snippet }
+    // Both halves may each appear somewhere in a multi-provider / multi-model
+    // list without forming an allowed pair. Path A requires the exact pair.
+    return { verdict: 'violation', route: label, why: 'the provider/model pair is not in the allowed list', line: providerProp.line, snippet: providerProp.snippet }
   }
   const half = providerProp ?? modelProp
   return {
@@ -619,6 +710,56 @@ function judgeCandidate(candidate, allowed) {
     line: half?.line,
     snippet: half?.snippet,
   }
+}
+
+/**
+ * Judge one object literal against the parent-only policy used when subagent
+ * model selection is disabled or its service is absent. Path A accepts an
+ * explicit route only when it exactly equals the parent Agent's current
+ * provider/model. A single literal half equal to the parent's half is enough
+ * for `ok` because the other half is inherited; a non-literal value stays
+ * `unknown` for `unresolvedRoute`.
+ *
+ * @param candidate - one scanned object literal.
+ * @param parent - the parent Agent's current `{ provider, model }`.
+ */
+function judgeParentOnlyCandidate(candidate, parent) {
+  const providerProp = candidate.props.find((prop) => prop.key === 'provider')
+  const modelProp = candidate.props.find((prop) => prop.key === 'model')
+  const provider = providerProp?.value
+  const model = modelProp?.value
+  const label = candidateLabel(provider, model)
+
+  if (provider !== undefined && provider !== parent.provider) {
+    return {
+      verdict: 'violation',
+      route: label,
+      why: `provider "${provider}" is not the parent Agent's current provider "${parent.provider}" (subagent model selection is disabled)`,
+      line: providerProp.line,
+      snippet: providerProp.snippet,
+    }
+  }
+  if (model !== undefined && model !== parent.model) {
+    return {
+      verdict: 'violation',
+      route: label,
+      why: `model "${model}" is not the parent Agent's current model "${parent.model}" (subagent model selection is disabled)`,
+      line: modelProp.line,
+      snippet: modelProp.snippet,
+    }
+  }
+  const unresolved = [providerProp, modelProp].filter((prop) => prop !== undefined && prop.value === undefined)
+  if (unresolved.length > 0) {
+    const first = unresolved[0]
+    return {
+      verdict: 'unknown',
+      route: label,
+      why: `\`${first.key}\` is not a plain string literal, so the route cannot be verified against the parent Agent's current route`,
+      line: first.line,
+      snippet: first.snippet,
+    }
+  }
+  return { verdict: 'ok' }
 }
 
 // #endregion
@@ -636,6 +777,21 @@ function guidanceText(config, routes) {
     `If you are unsure, omit both \`provider\` and \`model\`: the child then inherits the parent Agent route, which is always allowed.`,
     `Allowed routes for this Session:`,
     renderRoutes(routes),
+  ].join('\n')
+}
+
+/**
+ * The soft layer's text when subagent model selection is disabled (or its
+ * service is absent): path A then allows an explicit route only when it equals
+ * the parent Agent's current route.
+ */
+function parentOnlyGuidanceText(config, parent) {
+  return [
+    `Workflow subagent model selection: subagent model selection is disabled (no allowed list is configured), so the only explicit child route allowed is this parent Agent's current route (the same route the \`${config.discoveryToolName}\` tool reports).`,
+    `Before you pass \`provider\` or \`model\` to a workflow \`agent()\` call, call \`${config.discoveryToolName}\` and use only that route — a different explicit route is rejected before the run starts.`,
+    `If you are unsure, omit both \`provider\` and \`model\`: the child then inherits the parent Agent route, which is always allowed.`,
+    `Parent Agent's current route (the only allowed explicit route):`,
+    renderRoutes([parent]),
   ].join('\n')
 }
 
@@ -662,6 +818,23 @@ function denyReason(config, violations, allowed) {
   return lines.join('\n')
 }
 
+/** The hard layer's reason when selection is disabled and only the parent route is allowed. */
+function parentOnlyDenyReason(config, violations, parent) {
+  const lines = [
+    'Blocked by the Session route policy: subagent model selection is disabled, so a workflow script may explicitly select only this parent Agent\'s current route.',
+    '',
+    'Not allowed:',
+  ]
+  for (const violation of violations) {
+    lines.push(`- ${violation.route} — ${violation.why}${violation.line === undefined ? '' : ` (line ${violation.line}: ${violation.snippet})`}`)
+  }
+  lines.push('', 'Parent Agent\'s current route (the only allowed explicit route):', renderRoutes([parent]), '')
+  lines.push('Two ways to fix this, then call the workflow tool again:')
+  lines.push(`1. Use only that route${discoveryClause(config, ' to see the live parent Agent route')}.`)
+  lines.push('2. Omit `provider` and `model` from that `agent()` call — the child then inherits the parent Agent route, which is always allowed.')
+  return lines.join('\n')
+}
+
 /** The hard layer's reason for a route that could not be read statically. */
 function unresolvedReason(config, unknown, allowed) {
   const lines = [
@@ -675,6 +848,23 @@ function unresolvedReason(config, unknown, allowed) {
   lines.push('', 'Allowed routes for this Session:', renderRoutes(allowed), '')
   lines.push('Two ways to fix this, then call the workflow tool again:')
   lines.push(`1. Write the route as two plain string literals from the list above, so it is checkable${discoveryClause(config, ' for the live list')}.`)
+  lines.push('2. Omit `provider` and `model` from that `agent()` call — the child then inherits the parent Agent route, which is always allowed.')
+  return lines.join('\n')
+}
+
+/** The unresolved-route reason when selection is disabled and only the parent route is allowed. */
+function parentOnlyUnresolvedReason(config, unknown, parent) {
+  const lines = [
+    'Blocked by the Session route policy: this workflow script names a child route that cannot be verified before the run starts, and this deployment asks for unresolved routes to be rejected (`unresolvedRoute`). Subagent model selection is disabled, so only this parent Agent\'s current route may be selected explicitly.',
+    '',
+    'Could not verify:',
+  ]
+  for (const item of unknown) {
+    lines.push(`- ${item.route} — ${item.why}${item.line === undefined ? '' : ` (line ${item.line}: ${item.snippet})`}`)
+  }
+  lines.push('', 'Parent Agent\'s current route (the only allowed explicit route):', renderRoutes([parent]), '')
+  lines.push('Two ways to fix this, then call the workflow tool again:')
+  lines.push(`1. Write the parent route as two plain string literals, so it is checkable${discoveryClause(config, ' for the live parent Agent route')}.`)
   lines.push('2. Omit `provider` and `model` from that `agent()` call — the child then inherits the parent Agent route, which is always allowed.')
   return lines.join('\n')
 }
@@ -722,9 +912,10 @@ export function apply(ctx, config) {
         const agent = context?.agent ?? context?.scope
         if (!toolVisible(config.toolName, agent)) return ''
         if (!toolVisible(config.discoveryToolName, agent)) return ''
-        const routes = readAllowedRoutes(ctx, agent)
-        if (!Array.isArray(routes) || routes.length === 0) return ''
-        return guidanceText(config, routes)
+        const policy = readRoutePolicy(ctx, agent)
+        if (policy.kind === 'list') return guidanceText(config, policy.routes)
+        if (policy.kind === PARENT_ONLY) return parentOnlyGuidanceText(config, policy.route)
+        return ''
       },
     })
   }
@@ -737,28 +928,37 @@ export function apply(ctx, config) {
         if (typeof script !== 'string' || script.length === 0) return await next()
 
         const agent = exec.agent
-        const routes = readAllowedRoutes(ctx, agent)
-        if (routes === 'unreadable') {
+        const policy = readRoutePolicy(ctx, agent)
+        if (policy.kind === UNREADABLE) {
           if (!config.denyWhenPolicyUnreadable) return await next()
           return {
             kind: 'deny',
             reason: [
-              'Blocked by the Session route policy: this Session\'s allowed-route list could not be read, and this deployment denies workflow delegation when the list is unreadable (`denyWhenPolicyUnreadable`).',
+              'Blocked by the Session route policy: the subagent model-selection route policy could not be read, and this deployment denies workflow delegation when the policy is unreadable (`denyWhenPolicyUnreadable`).',
               '',
-              `Omit \`provider\` and \`model\` from every \`agent()\` call in this script — an inherited route needs no policy check — or fix the model-selection setting and try again.`,
+              'This check denies the call before inspecting individual routes, so omitting `provider` and `model` does not bypass it. Fix the subagent model-selection setting (or make the parent Agent route readable), then call the workflow tool again.',
             ].join('\n'),
           }
         }
-        if (!Array.isArray(routes) || routes.length === 0) return await next()
 
-        const judged = scanRouteProperties(script).map((candidate) => judgeCandidate(candidate, routes))
+        const candidates = scanRouteProperties(script)
+        const judged = policy.kind === 'list'
+          ? candidates.map((candidate) => judgeCandidate(candidate, policy.routes))
+          : candidates.map((candidate) => judgeParentOnlyCandidate(candidate, policy.route))
         const violations = judged.filter((item) => item.verdict === 'violation')
         const reasonConfig = toolVisible(config.discoveryToolName, agent) ? config : { ...config, discoveryToolName: undefined }
-        if (violations.length > 0) return { kind: 'deny', reason: denyReason(reasonConfig, violations, routes) }
+        if (violations.length > 0) {
+          const reason = policy.kind === 'list'
+            ? denyReason(reasonConfig, violations, policy.routes)
+            : parentOnlyDenyReason(reasonConfig, violations, policy.route)
+          return { kind: 'deny', reason }
+        }
 
         const unknown = judged.filter((item) => item.verdict === 'unknown')
         if (unknown.length > 0 && config.unresolvedRoute !== 'allow') {
-          const reason = unresolvedReason(reasonConfig, unknown, routes)
+          const reason = policy.kind === 'list'
+            ? unresolvedReason(reasonConfig, unknown, policy.routes)
+            : parentOnlyUnresolvedReason(reasonConfig, unknown, policy.route)
           return config.unresolvedRoute === 'ask' ? { kind: 'ask', reason } : { kind: 'deny', reason }
         }
         return await next()
@@ -780,10 +980,18 @@ export function apply(ctx, config) {
 export const __test = {
   validateConfig,
   normalizeRoutes,
+  PARENT_ONLY,
+  UNREADABLE,
   readAllowedRoutes,
+  readParentRoute,
+  readRoutePolicy,
   scanRouteProperties,
   judgeCandidate,
+  judgeParentOnlyCandidate,
   guidanceText,
+  parentOnlyGuidanceText,
   denyReason,
+  parentOnlyDenyReason,
   unresolvedReason,
+  parentOnlyUnresolvedReason,
 }
