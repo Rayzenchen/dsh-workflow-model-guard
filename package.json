@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-workflow-model-guard",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Extend the subagent model-selection allow-list to the workflow tool: a system-prompt section that appears only while the workflow tool is mounted, and a tools/pre-execute gate that denies a workflow script asking for an off-list provider/model route.",
